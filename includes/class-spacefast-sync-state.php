@@ -138,8 +138,11 @@ final class Spacefast_Sync_State {
 		if ( 'staged' === $status ) {
 			$state['staged_version_id'] = $version_id;
 		} else {
-			$state['last_version_id'] = $version_id;
-			$state['last_success_at'] = time();
+			// An unchanged publish returns no version id, so what is live stays recorded.
+			if ( '' !== $version_id ) {
+				$state['last_version_id'] = $version_id;
+				$state['last_success_at'] = time();
+			}
 			// A newer export is live, so promoting the older staged version would
 			// roll the site back. An unchanged review export proves nothing about live.
 			if ( 'live' === $status || ( 'unchanged' === $status && false === $state['active_review'] ) ) {
