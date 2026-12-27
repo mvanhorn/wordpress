@@ -150,6 +150,10 @@ final class Spacefast_Plugin {
 		if ( ! Spacefast_OAuth::has_scope( 'publish:write' ) ) {
 			return array( 'ok' => false, 'message' => __( 'Reconnect Spacefast to enable previews, promotion, and rollback.', 'spacefast-wordpress' ) );
 		}
+		// The deletion this version's full snapshot covers. A newer staged version can
+		// replace it in the state before a Finish, so an approval carries its own.
+		$covered = $version_id === $state['staged_version_id'] && 'snapshot' === $state['staged_publish_mode'] ? (string) $state['staged_deletion'] : '';
+		if ( null !== $approval && isset( $approval['deletion'] ) ) $covered = (string) $approval['deletion'];
 		$client = $client ?? new Spacefast_Client();
 		// Check the server, not the cached card: another publisher may have made it live.
 		$version = $client->get_static_version( $version_id );
@@ -171,7 +175,7 @@ final class Spacefast_Plugin {
 			$idempotency_key = null === $approval ? wp_generate_uuid4() : (string) $approval['idempotency_key'];
 			$result = $client->promote_version( $version_id, $idempotency_key, null === $approval ? '' : (string) $approval['token'] );
 			if ( ! $result['ok'] && 'confirmation_required' === $result['code'] && null === $approval ) {
-				return self::remember_approval( $action, $version_id, $idempotency_key, $result );
+				return self::remember_approval( $action, $version_id, $idempotency_key, $covered, $result );
 			}
 			if ( ! $result['ok'] && 'confirmation_token_required' === $result['code'] && null === $approval ) {
 				// An earlier request for this exact action is still open in Spacefast.
@@ -208,9 +212,7 @@ final class Spacefast_Plugin {
 		);
 		if ( 'discard' !== $action ) {
 			Spacefast_Settings::merge( array( 'verified_at' => time() ) );
-			if ( $version_id === $state['staged_version_id'] && 'snapshot' === $state['staged_publish_mode'] ) {
-				self::release_deletion_guard( $state['staged_deletion'] );
-			}
+			self::release_deletion_guard( $covered );
 		}
 		return $result;
 	}
@@ -219,9 +221,10 @@ final class Spacefast_Plugin {
 	 * Spacefast can ask a person to approve a promotion before it runs. Keep the
 	 * continuation token server-side and resend the identical request later.
 	 *
+	 * @param string              $covered Deletion the version's full snapshot covers, or ''.
 	 * @param array<string,mixed> $result confirmation_required response.
 	 */
-	private static function remember_approval( string $action, string $version_id, string $idempotency_key, array $result ): array {
+	private static function remember_approval( string $action, string $version_id, string $idempotency_key, string $covered, array $result ): array {
 		$details = $result['details'] ?? array();
 		$url = (string) ( $details['url'] ?? '' );
 		$token = (string) ( $details['continuationToken'] ?? '' );
@@ -236,6 +239,7 @@ final class Spacefast_Plugin {
 				'action' => $action,
 				'version_id' => $version_id,
 				'idempotency_key' => $idempotency_key,
+				'deletion' => $covered,
 				'token' => $token,
 				'url' => $url,
 				'expires_at' => false === $expires_at ? time() + 10 * MINUTE_IN_SECONDS : $expires_at,

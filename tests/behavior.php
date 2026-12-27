@@ -2043,6 +2043,26 @@ $superseded = $finish->invoke( null, $replay_client );
 $superseded_state = Spacefast_Sync_State::get();
 check( $superseded['ok'] && 'ver_staged' === $superseded_state['last_version_id'] && null === Spacefast_Plugin::pending_approval(), 'an approved go live finishes after a newer version was staged' );
 check( 'ver_newer' === $superseded_state['staged_version_id'], 'finishing an older approval keeps the newer staged card' );
+// The approval carries the deletion that version A's full snapshot covers.
+Spacefast_Sync_State::save( array_merge( $staged_state, array( 'staged_publish_mode' => 'snapshot', 'staged_deletion' => 'deletion-a' ) ) );
+$_POST = array( 'version_id' => 'ver_staged', '_wpnonce' => 'spacefast_wordpress_go_live' );
+$gated_client = new Spacefast_Client(
+	static fn( string $url ): array => str_ends_with( $url, '/promote' )
+		? array( 'response' => array( 'code' => 409 ), 'body' => json_encode( array( 'code' => 'confirmation_required', 'details' => array( 'url' => 'https://my.spacefast.test/approvals/gdc_a', 'continuationToken' => 'a-continuation', 'expiresAt' => gmdate( 'c', time() + 300 ) ) ) ) )
+		: response( 200, array( 'id' => 'ver_staged', 'status' => 'ready', 'isCurrentProduction' => false ) )
+);
+$action->invoke( null, 'go_live', $gated_client );
+$covering = array_merge( Spacefast_Plugin::pending_approval(), array( 'idempotency_key' => 'stored-finish-key' ) );
+check( 'deletion-a' === $covering['deletion'], 'an approval stores the deletion its full snapshot covers' );
+foreach ( array( 'deletion-a' => false, 'deletion-later' => 'deletion-later' ) as $guard => $left ) {
+	Spacefast_Sync_State::save( array_merge( $staged_state, array( 'staged_version_id' => 'ver_newer', 'staged_publish_mode' => 'patch', 'staged_deletion' => 'deletion-b' ) ) );
+	update_option( 'spacefast_wordpress_snapshot_required', $guard );
+	update_option( Spacefast_Plugin::APPROVAL_OPTION, $covering );
+	$_POST = array( '_wpnonce' => 'spacefast_wordpress_finish_approval', 'approval_request' => $approval_id->invoke( null, $covering ) );
+	$covered_finish = $finish->invoke( null, $replay_client );
+	check( $covered_finish['ok'] && $left === get_option( 'spacefast_wordpress_snapshot_required', false ) && 'ver_newer' === Spacefast_Sync_State::get()['staged_version_id'], "finishing a replaced full snapshot handles the {$guard} guard" );
+}
+delete_option( 'spacefast_wordpress_snapshot_required' );
 update_option( Spacefast_Plugin::APPROVAL_OPTION, array_merge( $pending, array( 'expires_at' => time() - 1 ) ) );
 check( null === Spacefast_Plugin::pending_approval() && false === get_option( Spacefast_Plugin::APPROVAL_OPTION, false ), 'an expired approval is dropped' );
 // Another request can replace the expired approval right before it is deleted.
