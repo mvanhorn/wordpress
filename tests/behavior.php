@@ -159,6 +159,13 @@ function maybe_serialize( $value ): string {
 function wp_cache_delete( string $name ): void {
 	unset( $GLOBALS['spacefast_cached_options'][ $name ] );
 }
+function wp_cache_get( string $name ) {
+	return $GLOBALS['spacefast_object_cache'][ $name ] ?? false;
+}
+function wp_cache_set( string $name, $value ): bool {
+	$GLOBALS['spacefast_object_cache'][ $name ] = $value;
+	return true;
+}
 function wp_json_encode( $value ): string {
 	return (string) json_encode( $value, JSON_UNESCAPED_SLASHES );
 }
@@ -230,6 +237,14 @@ final class Spacefast_Test_Wpdb {
 			$before();
 		}
 		list( $sql, $args ) = $prepared;
+		if ( str_starts_with( trim( $sql ), 'INSERT IGNORE' ) ) {
+			list( $option, $value ) = $args;
+			if ( ! empty( $GLOBALS['spacefast_blocked_options'][ $option ] ) || array_key_exists( $option, $GLOBALS['spacefast_options'] ) ) {
+				return 0;
+			}
+			$GLOBALS['spacefast_options'][ $option ] = unserialize( $value );
+			return 1;
+		}
 		if ( str_starts_with( trim( $sql ), 'UPDATE' ) ) {
 			list( $next, $option, $expected ) = $args;
 			$current = $GLOBALS['spacefast_options'][ $option ] ?? false;
@@ -1910,6 +1925,25 @@ $racing_client = new Spacefast_Client(
 );
 $raced_second = $action->invoke( null, 'rollback', $racing_client );
 check( ! $raced_second['ok'] && 'approval_unfinished' === $raced_second['code'] && $pending === Spacefast_Plugin::pending_approval(), 'an approval stored during another promotion request is not replaced' );
+// Another request can also insert its approval after this one last looked.
+delete_option( Spacefast_Plugin::APPROVAL_OPTION );
+$late_client = new Spacefast_Client(
+	static function ( string $url ) use ( $pending ): array {
+		if ( ! str_ends_with( $url, '/promote' ) ) return response( 200, array( 'id' => 'ver_other', 'status' => 'ready', 'isCurrentProduction' => false ) );
+		$GLOBALS['spacefast_before_query'] = static fn() => update_option( Spacefast_Plugin::APPROVAL_OPTION, $pending );
+		return array( 'response' => array( 'code' => 409 ), 'body' => json_encode( array(
+			'code' => 'confirmation_required',
+			'details' => array( 'url' => 'https://my.spacefast.test/approvals/gdc_two', 'continuationToken' => 'second-continuation', 'expiresAt' => gmdate( 'c', time() + 300 ) ),
+		) ) );
+	}
+);
+$late_second = $action->invoke( null, 'rollback', $late_client );
+check( ! $late_second['ok'] && 'approval_unfinished' === $late_second['code'] && $pending === Spacefast_Plugin::pending_approval(), 'an approval inserted right before the write is not replaced' );
+delete_option( 'spacefast_wordpress_insert_probe' );
+$GLOBALS['spacefast_object_cache']['notoptions'] = array( 'spacefast_wordpress_insert_probe' => true, 'other' => true );
+check( Spacefast_Sync_State::insert_option( 'spacefast_wordpress_insert_probe', array( 'a' => 1 ) ) && array( 'other' => true ) === $GLOBALS['spacefast_object_cache']['notoptions'], 'an inserted option is no longer cached as missing' );
+check( ! Spacefast_Sync_State::insert_option( 'spacefast_wordpress_insert_probe', array( 'a' => 2 ) ) && array( 'a' => 1 ) === get_option( 'spacefast_wordpress_insert_probe' ), 'a second insert leaves the first value' );
+delete_option( 'spacefast_wordpress_insert_probe' );
 $_POST = array( '_wpnonce' => 'spacefast_wordpress_finish_approval' );
 $unbound = $finish->invoke( null, $approval_client );
 check( ! $unbound['ok'] && 'approval_changed' === $unbound['code'] && null !== Spacefast_Plugin::pending_approval(), 'Finish without a request identity does nothing' );

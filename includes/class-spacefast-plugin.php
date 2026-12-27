@@ -229,8 +229,8 @@ final class Spacefast_Plugin {
 			return array( 'ok' => false, 'code' => 'confirmation_required', 'message' => __( 'Spacefast asked for an approval it did not describe. Try again from Spacefast.', 'spacefast-wordpress' ) );
 		}
 		$expires_at = strtotime( (string) ( $details['expiresAt'] ?? '' ) );
-		// add_option() refuses an existing row, so a concurrent request cannot replace it.
-		$stored = add_option(
+		// add_option() can overwrite a row that a concurrent request just inserted.
+		$stored = Spacefast_Sync_State::insert_option(
 			self::APPROVAL_OPTION,
 			array(
 				'action' => $action,
@@ -239,9 +239,7 @@ final class Spacefast_Plugin {
 				'token' => $token,
 				'url' => $url,
 				'expires_at' => false === $expires_at ? time() + 10 * MINUTE_IN_SECONDS : $expires_at,
-			),
-			'',
-			false
+			)
 		);
 		if ( ! $stored ) {
 			if ( null !== self::pending_approval() ) return self::approval_unfinished();

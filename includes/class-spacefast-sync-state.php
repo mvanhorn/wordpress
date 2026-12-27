@@ -217,6 +217,32 @@ final class Spacefast_Sync_State {
 	}
 
 	/**
+	 * Insert a non-autoloaded option only when no row exists. add_option() checks
+	 * first and then upserts, so it can replace a row inserted in between.
+	 *
+	 * @param mixed $value Option value.
+	 */
+	public static function insert_option( string $option, $value ): bool {
+		global $wpdb;
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				$option,
+				maybe_serialize( $value )
+			)
+		);
+		// Raw SQL bypasses WordPress's option cache, which may also remember that
+		// this option does not exist.
+		wp_cache_delete( $option, 'options' );
+		$missing = wp_cache_get( 'notoptions', 'options' );
+		if ( is_array( $missing ) && isset( $missing[ $option ] ) ) {
+			unset( $missing[ $option ] );
+			wp_cache_set( 'notoptions', $missing, 'options' );
+		}
+		return 1 === $inserted;
+	}
+
+	/**
 	 * Delete a non-autoloaded option only while it still holds the expected value.
 	 *
 	 * @param mixed $expected Expected value.
