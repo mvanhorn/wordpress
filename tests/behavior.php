@@ -2045,6 +2045,13 @@ check( $superseded['ok'] && 'ver_staged' === $superseded_state['last_version_id'
 check( 'ver_newer' === $superseded_state['staged_version_id'], 'finishing an older approval keeps the newer staged card' );
 update_option( Spacefast_Plugin::APPROVAL_OPTION, array_merge( $pending, array( 'expires_at' => time() - 1 ) ) );
 check( null === Spacefast_Plugin::pending_approval() && false === get_option( Spacefast_Plugin::APPROVAL_OPTION, false ), 'an expired approval is dropped' );
+// Another request can replace the expired approval right before it is deleted.
+update_option( Spacefast_Plugin::APPROVAL_OPTION, array_merge( $pending, array( 'expires_at' => time() - 1 ) ) );
+$GLOBALS['spacefast_before_query'] = static fn() => update_option( Spacefast_Plugin::APPROVAL_OPTION, $newer_approval );
+check( $newer_approval === Spacefast_Plugin::pending_approval(), 'an approval that replaces an expired one is returned' );
+update_option( Spacefast_Plugin::APPROVAL_OPTION, array_merge( $pending, array( 'expires_at' => time() - 1 ) ) );
+$GLOBALS['spacefast_before_query'] = static fn() => update_option( Spacefast_Plugin::APPROVAL_OPTION, array_merge( $newer_approval, array( 'expires_at' => time() - 1 ) ) );
+check( null === Spacefast_Plugin::pending_approval() && false === get_option( Spacefast_Plugin::APPROVAL_OPTION, false ), 'an expired replacement is dropped too' );
 $open_client = new Spacefast_Client(
 	static fn( string $url ): array => str_ends_with( $url, '/promote' )
 		? array( 'response' => array( 'code' => 409 ), 'body' => json_encode( array( 'code' => 'confirmation_token_required', 'detail' => 'Send this request again with the continuation token in the X-Spacefast-Continuation-Token header.', 'details' => array( 'approvalId' => 'gdc_one' ) ) ) )

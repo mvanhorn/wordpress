@@ -262,13 +262,14 @@ final class Spacefast_Plugin {
 
 	/** @return array<string,mixed>|null */
 	public static function pending_approval(): ?array {
-		$approval = get_option( self::APPROVAL_OPTION, null );
-		if ( ! is_array( $approval ) || ! in_array( $approval['action'] ?? '', array( 'go_live', 'rollback' ), true ) ) return null;
-		if ( (int) ( $approval['expires_at'] ?? 0 ) <= time() ) {
-			Spacefast_Sync_State::compare_and_delete_option( self::APPROVAL_OPTION, $approval );
-			return null;
+		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
+			$approval = get_option( self::APPROVAL_OPTION, null );
+			if ( ! is_array( $approval ) || ! in_array( $approval['action'] ?? '', array( 'go_live', 'rollback' ), true ) ) return null;
+			if ( (int) ( $approval['expires_at'] ?? 0 ) > time() ) return $approval;
+			// A failed delete means another request replaced the expired row, so read the new one.
+			if ( Spacefast_Sync_State::compare_and_delete_option( self::APPROVAL_OPTION, $approval ) ) return null;
 		}
-		return $approval;
+		return null;
 	}
 
 	/**
