@@ -12,6 +12,9 @@ final class Spacefast_Plugin {
 	/** @var bool */
 	private static $change_recorded = false;
 
+	/** @var string|null Source of the export this request is starting, until it starts. */
+	private static $starting_source = null;
+
 	public static function boot(): void {
 		add_action( 'admin_menu', array( __CLASS__, 'admin_menu' ) );
 		add_action( 'admin_init', array( __CLASS__, 'oauth_callback' ) );
@@ -1090,24 +1093,19 @@ final class Spacefast_Plugin {
 			return;
 		}
 		self::configure_simply_static();
+		// Simply Static fires its start hook inside run_static_export(). The source
+		// stays out of the shared state so an attempt it refuses cannot relabel an
+		// export that another request started.
+		self::$starting_source = (string) $snapshot['pending_source'];
 		try {
 			Spacefast_Sync_State::mutate(
 				static function ( array $state ): array {
 					$state['last_attempt_at'] = time();
-					$state['active_source'] = $state['pending_source'];
-					$state['active_review'] = ! empty( Spacefast_Settings::get()['review_before_live'] );
 					return $state;
 				}
 			);
 			$started = \Simply_Static\Plugin::instance()->run_static_export();
 			if ( ! $started ) {
-				Spacefast_Sync_State::mutate(
-					static function ( array $state ): array {
-						$state['active_review'] = null;
-						$state['active_source'] = 'manual';
-						return $state;
-					}
-				);
 				self::schedule( time() + 60 );
 				return;
 			}
@@ -1120,7 +1118,9 @@ final class Spacefast_Plugin {
 				}
 			);
 		} catch ( Throwable $error ) {
-			self::static_publish_failed( $error->getMessage() );
+			self::static_publish_failed( $error->getMessage(), null !== self::$starting_source );
+		} finally {
+			self::$starting_source = null;
 		}
 	}
 
@@ -1236,8 +1236,10 @@ final class Spacefast_Plugin {
 		}
 		Spacefast_Static_Publisher::reset();
 		$deletion = (string) get_option( 'spacefast_wordpress_snapshot_required', '' );
+		$source = self::$starting_source ?? 'manual';
+		self::$starting_source = null;
 		Spacefast_Sync_State::mutate(
-			static function ( array $state ) use ( $deletion ): array {
+			static function ( array $state ) use ( $deletion, $source ): array {
 				$next = Spacefast_Sync_State::record_change(
 					$state,
 					'static_export',
@@ -1245,7 +1247,7 @@ final class Spacefast_Plugin {
 				);
 				$next['last_status'] = 'exporting';
 				$next['active_review'] = ! empty( Spacefast_Settings::get()['review_before_live'] );
-				$next['active_source'] = null !== $state['active_review'] ? $state['active_source'] : 'manual';
+				$next['active_source'] = $source;
 				$next['active_generation'] = (int) $next['desired'];
 				$next['active_deletion'] = $deletion;
 				$next['last_attempt_at'] = time();
@@ -1282,9 +1284,11 @@ final class Spacefast_Plugin {
 		}
 	}
 
-	public static function static_publish_failed( string $message ): void {
+	/** @param bool $not_started The failed attempt never started an export, so a running one is not its own. */
+	public static function static_publish_failed( string $message, bool $not_started = false ): void {
 		Spacefast_Sync_State::mutate(
-			static function ( array $state ) use ( $message ): array {
+			static function ( array $state ) use ( $message, $not_started ): array {
+				if ( $not_started && self::static_delivery_active( $state ) ) return $state;
 				$state['last_status'] = 'blocked';
 				$state['last_message'] = $message;
 				$state['active_generation'] = 0;

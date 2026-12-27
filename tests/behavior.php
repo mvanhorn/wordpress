@@ -1488,7 +1488,8 @@ eval(
 			public static $runs = 0;
 			private static $instance;
 			public static function instance() { return self::$instance ??= new self(); }
-			public function run_static_export() { self::$runs++; return true; }
+			public static $on_run = null;
+			public function run_static_export() { self::$runs++; return self::$on_run ? ( self::$on_run )() : true; }
 		}
 	}'
 );
@@ -1527,6 +1528,41 @@ check( 0 === \Simply_Static\Plugin::$runs, 'a recent active export is not starte
 check( false !== wp_next_scheduled( Spacefast_Sync_State::HOOK ), 'an active export retains a stale-recovery watchdog' );
 Spacefast_Plugin::static_publish_progress( 'uploading' );
 check( 'uploading' === Spacefast_Sync_State::get()['last_status'], 'static upload progress refreshes the delivery heartbeat' );
+
+// The start hook fires inside run_static_export(), so an export started by
+// another request must keep its own source when this attempt is refused.
+$auto_pending = array_merge( Spacefast_Sync_State::defaults(), array( 'desired' => 1, 'pending_source' => 'auto' ) );
+Spacefast_Sync_State::save( $auto_pending );
+\Simply_Static\Plugin::$on_run = static function (): bool {
+	Spacefast_Plugin::static_export_started();
+	return true;
+};
+$deliver_static->invoke( null, $auto_pending );
+check( 'auto' === Spacefast_Sync_State::get()['active_source'], 'an automatic export records its own source' );
+
+foreach ( array( 'refused', 'failed' ) as $outcome ) {
+	Spacefast_Settings::merge( array( 'review_before_live' => true ) );
+	Spacefast_Sync_State::save( $auto_pending );
+	Spacefast_Plugin::static_export_started();
+	$direct_export = Spacefast_Sync_State::get();
+	check( 'manual' === $direct_export['active_source'] && true === $direct_export['active_review'], 'an export started in Simply Static is manual' );
+	Spacefast_Settings::merge( array( 'review_before_live' => false ) );
+	\Simply_Static\Plugin::$on_run = static function () use ( $outcome ): bool {
+		if ( 'failed' === $outcome ) throw new RuntimeException( 'start failed' );
+		return false;
+	};
+	$deliver_static->invoke( null, $auto_pending );
+	$after_attempt = Spacefast_Sync_State::get();
+	foreach ( array( 'active_source', 'active_review', 'active_generation', 'last_status' ) as $field ) {
+		check( $direct_export[ $field ] === $after_attempt[ $field ], "a {$outcome} attempt keeps the running export's {$field}" );
+	}
+}
+Spacefast_Sync_State::save( $auto_pending );
+\Simply_Static\Plugin::$on_run = static fn(): bool => false;
+$deliver_static->invoke( null, $auto_pending );
+Spacefast_Plugin::static_export_started();
+check( 'manual' === Spacefast_Sync_State::get()['active_source'], 'a refused attempt does not label the next direct export' );
+\Simply_Static\Plugin::$on_run = null;
 
 Spacefast_Static_Publisher::reset();
 $retry_requests = array();
