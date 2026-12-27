@@ -1792,6 +1792,19 @@ foreach ( array( 'go_live', 'rollback', 'discard' ) as $verb ) {
 	try { $action->invoke( null, $verb, $version_client ); } catch ( RuntimeException $error ) { $denied = true; }
 	check( $denied && $before === count( $version_requests ), 'editor cannot ' . $verb . ' through a forged form' );
 }
+$can_view = new ReflectionMethod( Spacefast_Plugin::class, 'can_view' );
+$GLOBALS['spacefast_test_caps'] = array( 'edit_posts' );
+$GLOBALS['spacefast_test_filters']['spacefast_wordpress_can_promote'] = static fn( bool $allowed ): bool => true;
+check( $can_view->invoke( null ), 'a delegated promoter sees the versions of a configured static site' );
+$verified_at = Spacefast_Settings::get()['verified_at'];
+foreach ( array( array( 'mode' => Spacefast_Settings::MODE_HEADLESS ), array( 'verified_at' => 0 ) ) as $unavailable ) {
+	Spacefast_Settings::merge( $unavailable );
+	check( ! $can_view->invoke( null ), 'a delegated promoter gets no page in headless mode or before a Space is configured' );
+	$GLOBALS['spacefast_test_caps'] = array( 'manage_options' );
+	check( $can_view->invoke( null ), 'administrators keep the page in every mode' );
+	$GLOBALS['spacefast_test_caps'] = array( 'edit_posts' );
+	Spacefast_Settings::merge( array( 'mode' => Spacefast_Settings::MODE_STATIC, 'verified_at' => $verified_at ) );
+}
 $GLOBALS['spacefast_test_caps'] = array( 'manage_options' );
 $GLOBALS['spacefast_test_filters']['spacefast_wordpress_can_promote'] = static fn( bool $allowed ): bool => false;
 check( ! Spacefast_Plugin::can_promote(), 'the promotion capability filter can restrict administrators' );

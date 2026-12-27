@@ -116,7 +116,13 @@ final class Spacefast_Plugin {
 
 	/** Page access only: each action still checks its own capability. */
 	private static function can_view(): bool {
-		return self::can_stage() || self::can_promote();
+		// Version actions need static mode and a configured Space, so a delegated
+		// promoter gets no page without them. Administrators can always stage.
+		return self::can_stage() || (
+			Spacefast_Settings::MODE_STATIC === Spacefast_Settings::mode()
+			&& Spacefast_Settings::configured()
+			&& self::can_promote()
+		);
 	}
 
 	/** Authorize every entry point before using the stored Team credential. */
