@@ -1180,7 +1180,7 @@ final class Spacefast_Plugin {
 			<h1><?php esc_html_e( 'Spacefast', 'spacefast-wordpress' ); ?></h1>
 			<p><?php esc_html_e( 'Publish this WordPress site to a fast, static Space.', 'spacefast-wordpress' ); ?></p>
 			<?php if ( is_array( $notice ) ) : ?>
-				<div class="notice notice-<?php echo esc_attr( 'error' === $notice['type'] ? 'error' : 'success' ); ?> is-dismissible"><p><?php echo esc_html( $notice['message'] ); ?></p></div>
+				<div class="notice notice-<?php echo esc_attr( in_array( $notice['type'], array( 'error', 'warning' ), true ) ? $notice['type'] : 'success' ); ?> is-dismissible"><p><?php echo esc_html( $notice['message'] ); ?></p></div>
 			<?php endif; ?>
 			<?php if ( ! $authorized ) : ?>
 				<div class="card" style="max-width:720px;padding:24px">

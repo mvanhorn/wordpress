@@ -571,6 +571,20 @@ unset( $GLOBALS['spacefast_cached_options'][ Spacefast_Sync_State::OPTION ] );
 $unchanged_state = Spacefast_Sync_State::mutate( static fn( array $current ): array => $current );
 check( $cas_ack === $unchanged_state, 'an unchanged journal transition succeeds without becoming a false CAS conflict' );
 
+// A row saved by an earlier version has none of the newer fields.
+$older_row = array_diff_key(
+	array_merge( Spacefast_Sync_State::defaults(), array( 'desired' => 3, 'delivered' => 2, 'event_id' => 'event-three' ) ),
+	array_flip( array( 'build_outcomes', 'build_outcomes_dropped', 'blocked_generation' ) )
+);
+Spacefast_Sync_State::save( $older_row );
+$upgraded = Spacefast_Sync_State::mutate(
+	static fn( array $current ): array => Spacefast_Sync_State::acknowledge_build_terminal( $current, 'succeeded' )
+);
+check( 3 === $upgraded['desired'] && 'event-three' === $upgraded['event_id'], 'a row saved by an earlier version keeps its pending generation' );
+check( 1 === count( $upgraded['build_outcomes'] ), 'a row saved by an earlier version can be updated' );
+check( $upgraded === get_option( Spacefast_Sync_State::OPTION ), 'updating an older row saves the complete state' );
+Spacefast_Sync_State::save( $cas_ack );
+
 $invalid_response = new Spacefast_Client(
 	static fn(): array => array(
 		'response' => array( 'code' => 200 ),

@@ -37,8 +37,15 @@ final class Spacefast_Sync_State {
 	 * @return array{desired:int,delivered:int,event_id:string,reasons:array<int,string>,attempts:int,next_at:int,last_status:string,last_message:string,last_build_id:string,last_version_id:string,last_change_at:int,last_attempt_at:int,last_success_at:int,last_settings_sync_at:int,active_generation:int,settings_pending:bool,build_outcomes:array<int,array{generation:int,status:string,message:string}>,build_outcomes_dropped:int,blocked_generation:int}
 	 */
 	public static function get(): array {
-		$value = get_option( self::OPTION, array() );
-		return array_merge( self::defaults(), is_array( $value ) ? $value : array() );
+		return self::with_defaults( get_option( self::OPTION, array() ) );
+	}
+
+	/**
+	 * @param mixed $stored Stored option value.
+	 * @return array<string,mixed>
+	 */
+	private static function with_defaults( $stored ): array {
+		return array_merge( self::defaults(), is_array( $stored ) ? $stored : array() );
 	}
 
 	/**
@@ -196,14 +203,17 @@ final class Spacefast_Sync_State {
 	 */
 	public static function mutate( callable $transition ): array {
 		for ( $attempt = 0; $attempt < 10; $attempt++ ) {
-			$current = self::get();
+			// Compare against the stored value itself: a row saved by an older
+			// version has fewer fields than the state the transition receives.
+			$stored = get_option( self::OPTION, array() );
+			$current = self::with_defaults( $stored );
 			$next = $transition( $current );
 			// MySQL reports zero affected rows when the serialized value is
 			// unchanged. That is a successful no-op, not a CAS conflict.
 			if ( $next === $current ) {
 				return $current;
 			}
-			if ( self::compare_and_swap_option( self::OPTION, $current, $next ) ) {
+			if ( self::compare_and_swap_option( self::OPTION, $stored, $next ) ) {
 				return $next;
 			}
 		}
