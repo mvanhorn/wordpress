@@ -28,6 +28,7 @@ final class Spacefast_Settings {
 				'team_name' => '',
 				'team_slug' => '',
 				'space_id' => '',
+				'connection_id' => '',
 				'space_name' => '',
 				'space_slug' => '',
 				'live_url' => '',
@@ -98,6 +99,15 @@ final class Spacefast_Settings {
 		return self::authorized()
 			&& '' !== $value['team_id']
 			&& '' !== $value['space_id'];
+	}
+
+	/**
+	 * Identifies one connection. Reconnecting to the same Space gives a new key,
+	 * because delivery generations restart with it.
+	 */
+	public static function connection_key(): string {
+		$value = self::get();
+		return $value['space_id'] . '|' . $value['connection_id'];
 	}
 
 	public static function disconnect(): void {

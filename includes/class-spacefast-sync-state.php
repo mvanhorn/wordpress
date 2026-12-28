@@ -7,7 +7,7 @@ final class Spacefast_Sync_State {
 	const HOOK = 'spacefast_wordpress_deliver';
 
 	/**
-	 * @return array{desired:int,delivered:int,event_id:string,reasons:array<int,string>,attempts:int,next_at:int,last_status:string,last_message:string,last_build_id:string,last_version_id:string,last_change_at:int,last_attempt_at:int,last_success_at:int,last_settings_sync_at:int,active_generation:int,settings_pending:bool,build_outcomes:array<int,array{generation:int,status:string,message:string}>}
+	 * @return array{desired:int,delivered:int,event_id:string,reasons:array<int,string>,attempts:int,next_at:int,last_status:string,last_message:string,last_build_id:string,last_version_id:string,last_change_at:int,last_attempt_at:int,last_success_at:int,last_settings_sync_at:int,active_generation:int,settings_pending:bool,build_outcomes:array<int,array{generation:int,status:string,message:string}>,build_outcomes_dropped:int,blocked_generation:int}
 	 */
 	public static function defaults(): array {
 		return array(
@@ -28,11 +28,13 @@ final class Spacefast_Sync_State {
 			'active_generation' => 0,
 			'settings_pending' => false,
 			'build_outcomes' => array(),
+			'build_outcomes_dropped' => 0,
+			'blocked_generation' => 0,
 		);
 	}
 
 	/**
-	 * @return array{desired:int,delivered:int,event_id:string,reasons:array<int,string>,attempts:int,next_at:int,last_status:string,last_message:string,last_build_id:string,last_version_id:string,last_change_at:int,last_attempt_at:int,last_success_at:int,last_settings_sync_at:int,active_generation:int,settings_pending:bool,build_outcomes:array<int,array{generation:int,status:string,message:string}>}
+	 * @return array{desired:int,delivered:int,event_id:string,reasons:array<int,string>,attempts:int,next_at:int,last_status:string,last_message:string,last_build_id:string,last_version_id:string,last_change_at:int,last_attempt_at:int,last_success_at:int,last_settings_sync_at:int,active_generation:int,settings_pending:bool,build_outcomes:array<int,array{generation:int,status:string,message:string}>,build_outcomes_dropped:int,blocked_generation:int}
 	 */
 	public static function get(): array {
 		$value = get_option( self::OPTION, array() );
@@ -93,13 +95,16 @@ final class Spacefast_Sync_State {
 		}
 		// Only one build runs at a time, so the last accepted generation is the
 		// one that just finished. Later changes must not erase this result.
-		$state['build_outcomes'] = array_slice(
-			array_merge(
-				(array) $state['build_outcomes'],
-				array( array( 'generation' => (int) $state['delivered'], 'status' => $status, 'message' => $message ) )
-			),
-			-10
+		$outcomes = array_merge(
+			(array) $state['build_outcomes'],
+			array( array( 'generation' => (int) $state['delivered'], 'status' => $status, 'message' => $message ) )
 		);
+		// Remember how far the removed history reached, so a later build is never
+		// reported as the result of a request whose own result is gone.
+		foreach ( array_slice( $outcomes, 0, -10 ) as $dropped ) {
+			$state['build_outcomes_dropped'] = max( (int) $state['build_outcomes_dropped'], (int) $dropped['generation'] );
+		}
+		$state['build_outcomes'] = array_slice( $outcomes, -10 );
 		if ( 'succeeded' === $status ) {
 			$state['last_status'] = (int) $state['desired'] > (int) $state['delivered'] ? 'pending' : 'live';
 			$state['last_message'] = '';
@@ -108,9 +113,21 @@ final class Spacefast_Sync_State {
 			return $state;
 		}
 		$state['last_status'] = 'blocked';
+		$state['blocked_generation'] = (int) $state['delivered'];
 		$state['last_build_id'] = '';
 		$state['last_message'] = $message;
 		return $state;
+	}
+
+	/**
+	 * Whether delivery is blocked for a generation. A failed earlier build does
+	 * not block a later request; 0 means the block is not tied to one build.
+	 *
+	 * @param array<string,mixed> $state State.
+	 */
+	public static function blocks( array $state, int $generation ): bool {
+		$blocked = (int) ( $state['blocked_generation'] ?? 0 );
+		return 'blocked' === $state['last_status'] && ( 0 === $blocked || $blocked >= $generation );
 	}
 
 	/**
@@ -120,6 +137,13 @@ final class Spacefast_Sync_State {
 	 * @return array{generation:int,status:string,message:string}|null
 	 */
 	public static function build_outcome( array $state, int $generation ): ?array {
+		if ( $generation <= (int) ( $state['build_outcomes_dropped'] ?? 0 ) ) {
+			return array(
+				'generation' => $generation,
+				'status' => 'unavailable',
+				'message' => 'The result of the requested build is no longer available because newer builds replaced it.',
+			);
+		}
 		foreach ( (array) ( $state['build_outcomes'] ?? array() ) as $outcome ) {
 			if ( (int) $outcome['generation'] >= $generation ) return $outcome;
 		}

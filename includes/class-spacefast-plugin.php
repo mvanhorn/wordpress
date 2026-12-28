@@ -273,7 +273,10 @@ final class Spacefast_Plugin {
 	 */
 	private static function connect_space( array $space, array $team ): array {
 		$current_settings = Spacefast_Settings::get();
+		$connection_id = (string) $current_settings['connection_id'];
 		if ( ! hash_equals( (string) $current_settings['space_id'], (string) $space['id'] ) ) {
+			// Generations restart below, so the connection gets a new identity.
+			$connection_id = (string) wp_generate_uuid4();
 			wp_clear_scheduled_hook( Spacefast_Sync_State::HOOK );
 			Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
 			Spacefast_Static_Publisher::reset();
@@ -286,6 +289,7 @@ final class Spacefast_Plugin {
 				'team_name' => (string) ( $team['name'] ?? $space['teamSlug'] ?? '' ),
 				'team_slug' => (string) ( $team['slug'] ?? $space['teamSlug'] ?? '' ),
 				'space_id' => (string) $space['id'],
+				'connection_id' => $connection_id,
 				'space_name' => (string) ( $space['title'] ?? $space['name'] ?? $space['slug'] ?? '' ),
 				'space_slug' => (string) ( $space['slug'] ?? '' ),
 				'live_url' => (string) ( $space['liveUrl'] ?? '' ),
@@ -350,18 +354,25 @@ final class Spacefast_Plugin {
 	public static function disconnect(): void {
 		self::assert_admin( 'spacefast_wordpress_disconnect' );
 		$result = self::do_disconnect();
-		self::notice( $result['ok'] ? 'success' : 'error', $result['message'] );
+		self::notice( $result['revoked'] ? 'success' : 'warning', $result['message'] );
 		self::redirect();
 	}
 
-	/** @return array{ok:bool,message:string} */
+	/**
+	 * Always removes the local connection, so a site that cannot reach Spacefast
+	 * can still disconnect.
+	 *
+	 * @return array{revoked:bool,message:string}
+	 */
 	public static function do_disconnect(): array {
-		// The saved tokens are the only way to retry a failed revocation.
-		if ( ! ( new Spacefast_OAuth() )->revoke() ) {
-			return array( 'ok' => false, 'message' => __( 'Spacefast did not confirm that access was revoked, so the connection was kept. Try disconnecting again.', 'spacefast-wordpress' ) );
-		}
+		$revoked = ( new Spacefast_OAuth() )->revoke();
 		Spacefast_Settings::disconnect();
-		return array( 'ok' => true, 'message' => __( 'Spacefast disconnected and its refresh access was revoked.', 'spacefast-wordpress' ) );
+		return array(
+			'revoked' => $revoked,
+			'message' => $revoked
+				? __( 'Spacefast disconnected and its refresh access was revoked.', 'spacefast-wordpress' )
+				: __( 'Spacefast disconnected, but it did not confirm that access was revoked. Remote access may still be active.', 'spacefast-wordpress' ),
+		);
 	}
 
 	public static function test_connection(): void {
@@ -386,7 +397,7 @@ final class Spacefast_Plugin {
 		self::redirect();
 	}
 
-	/** @return array{ok:bool,message:string,generation?:int,space_id?:string,retrying?:bool} */
+	/** @return array{ok:bool,message:string,generation?:int,connection?:string,retrying?:bool} */
 	public static function do_manual_build(): array {
 		if ( Spacefast_Settings::MODE_HEADLESS !== Spacefast_Settings::mode() ) {
 			return array( 'ok' => false, 'message' => __( 'Switch to Headless CMS to trigger repository builds.', 'spacefast-wordpress' ) );
@@ -394,20 +405,25 @@ final class Spacefast_Plugin {
 		if ( ! Spacefast_Settings::selected() ) {
 			return array( 'ok' => false, 'message' => __( 'Connect Spacefast and choose a Space first.', 'spacefast-wordpress' ) );
 		}
-		$space_id = (string) Spacefast_Settings::get()['space_id'];
+		$connection = Spacefast_Settings::connection_key();
 		$generation = self::record_change( 'manual', true );
 		wp_clear_scheduled_hook( Spacefast_Sync_State::HOOK );
 		self::deliver();
 		$state = Spacefast_Sync_State::get();
+		$ok = ! Spacefast_Sync_State::blocks( $state, $generation );
+		// Blocked, but not for this request: an earlier build failed just now.
+		$queued = $ok && 'blocked' === $state['last_status'];
 		$retrying = 'retrying' === $state['last_status'];
 		return array(
-			'ok' => 'blocked' !== $state['last_status'],
-			'message' => $retrying
-				? __( 'Spacefast could not start the build yet. A retry is scheduled.', 'spacefast-wordpress' )
-				: ( (string) $state['last_message'] ?: __( 'Build requested.', 'spacefast-wordpress' ) ),
+			'ok' => $ok,
+			'message' => match ( true ) {
+				$queued => __( 'The previous build failed. The requested build is scheduled.', 'spacefast-wordpress' ),
+				$retrying => __( 'Spacefast could not start the build yet. A retry is scheduled.', 'spacefast-wordpress' ),
+				default => (string) $state['last_message'] ?: __( 'Build requested.', 'spacefast-wordpress' ),
+			},
 			'generation' => $generation,
-			'space_id' => $space_id,
-			'retrying' => $retrying,
+			'connection' => $connection,
+			'retrying' => $retrying || $queued,
 		);
 	}
 
@@ -418,7 +434,7 @@ final class Spacefast_Plugin {
 		self::redirect();
 	}
 
-	/** @return array{ok:bool,message:string,generation?:int,space_id?:string} */
+	/** @return array{ok:bool,message:string,generation?:int,connection?:string} */
 	public static function do_manual_static_publish(): array {
 		if ( Spacefast_Settings::MODE_STATIC !== Spacefast_Settings::mode() ) {
 			return array( 'ok' => false, 'message' => __( 'Switch to Static WordPress to publish an export.', 'spacefast-wordpress' ) );
@@ -432,7 +448,7 @@ final class Spacefast_Plugin {
 		$before = Spacefast_Sync_State::get();
 		$was_active = self::static_delivery_active( $before );
 		$previous_attempt = (int) $before['last_attempt_at'];
-		$space_id = (string) Spacefast_Settings::get()['space_id'];
+		$connection = Spacefast_Settings::connection_key();
 		$generation = self::record_change( 'manual', true );
 		wp_clear_scheduled_hook( Spacefast_Sync_State::HOOK );
 		self::deliver();
@@ -447,7 +463,7 @@ final class Spacefast_Plugin {
 			$accepted => __( 'Publish requested. It is pending and will start automatically.', 'spacefast-wordpress' ),
 			default => (string) $state['last_message'] ?: __( 'The publish could not start. The current live version is safe.', 'spacefast-wordpress' ),
 		};
-		return array( 'ok' => $accepted, 'message' => $message, 'generation' => $generation, 'space_id' => $space_id );
+		return array( 'ok' => $accepted, 'message' => $message, 'generation' => $generation, 'connection' => $connection );
 	}
 
 	public static function save_settings(): void {
@@ -729,6 +745,7 @@ final class Spacefast_Plugin {
 						static function ( array $state ) use ( $settings_sync ): array {
 							if ( 'building' !== (string) $state['last_status'] || '' === (string) $state['last_build_id'] ) {
 								$state['last_status'] = 'blocked';
+								$state['blocked_generation'] = 0;
 							}
 							$state['last_message'] = $settings_sync['message'];
 							return $state;
@@ -775,8 +792,9 @@ final class Spacefast_Plugin {
 			}
 
 			$current = Spacefast_Sync_State::mutate(
-				static function ( array $state ) use ( $result ): array {
+				static function ( array $state ) use ( $result, $generation ): array {
 					$state['last_status'] = $result['retryable'] ? 'retrying' : 'blocked';
+					$state['blocked_generation'] = $generation;
 					$state['last_message'] = $result['message'];
 					if ( $result['retryable'] ) {
 						$state['attempts'] = (int) $state['attempts'] + 1;
@@ -799,10 +817,16 @@ final class Spacefast_Plugin {
 	private static function poll_headless_build( array $snapshot ): void {
 		$result = ( new Spacefast_Client() )->get_build( (string) $snapshot['last_build_id'] );
 		if ( ! $result['ok'] ) {
-			if ( $result['retryable'] ) self::schedule( time() + 60 );
-			else Spacefast_Sync_State::mutate(
+			if ( $result['retryable'] ) {
+				self::schedule( time() + 60 );
+				return;
+			}
+			$current = Spacefast_Sync_State::mutate(
 				static fn( array $state ): array => Spacefast_Sync_State::acknowledge_build_terminal( $state, 'failed', $result['message'] )
 			);
+			if ( (int) $current['desired'] > (int) $current['delivered'] ) {
+				self::schedule_after_change( (int) $current['last_change_at'] );
+			}
 			return;
 		}
 		$build = $result['data'];
@@ -1037,6 +1061,7 @@ final class Spacefast_Plugin {
 		Spacefast_Sync_State::mutate(
 			static function ( array $state ) use ( $message ): array {
 				$state['last_status'] = 'blocked';
+				$state['blocked_generation'] = 0;
 				$state['last_message'] = $message;
 				$state['active_generation'] = 0;
 				return $state;

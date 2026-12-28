@@ -140,7 +140,8 @@ function get_post_type_archive_link( string $post_type ) {
 	return $GLOBALS['spacefast_post_types'][ $post_type ]->archive_link ?? false;
 }
 function wp_generate_uuid4(): string {
-	return '00000000-0000-4000-8000-000000000001';
+	static $count = 0;
+	return sprintf( '00000000-0000-4000-8000-%012d', ++$count );
 }
 function wp_generate_password( int $length ): string {
 	return str_repeat( 'a', $length );
@@ -1669,6 +1670,8 @@ final class WP_CLI {
 	public static function add_command( string $name, $command ): void { self::$commands[ $name ] = $command; }
 	public static function line( string $line ): void { self::$lines[] = $line; }
 	public static function success( string $line ): void { self::$lines[] = $line; }
+	public static array $warnings = array();
+	public static function warning( string $line ): void { self::$warnings[] = $line; }
 	public static function error( string $line ): void { throw new RuntimeException( $line ); }
 	public static function confirm( string $line, array $args ): void { self::$confirmation = $args; }
 }
@@ -1740,8 +1743,8 @@ $finished_build = static function ( string $status, string $message = '' ): arra
 	$state = Spacefast_Sync_State::acknowledge_build_terminal( $state, $status, $message );
 	return Spacefast_Sync_State::record_change( $state, 'post_publish', 'event-2' );
 };
-$space_id = $connection['space_id'];
-$wait_build = static fn( int $generation ) => $wait->invoke( $cli, $generation, microtime( true ) + 0.01, $space_id, null, true );
+$connection_key = Spacefast_Settings::connection_key();
+$wait_build = static fn( int $generation ) => $wait->invoke( $cli, $generation, microtime( true ) + 0.01, $connection_key, null, true );
 Spacefast_Sync_State::save( $finished_build( 'failed', 'Build broke' ) );
 check( 'pending' === Spacefast_Sync_State::get()['last_status'], 'new content after a failed build is pending' );
 $cli_error( static fn() => $wait_build( 1 ), 'Build broke' );
@@ -1752,7 +1755,54 @@ $wait_build( 2 );
 Spacefast_Sync_State::save( $finished_build( 'succeeded' ) );
 $wait_build( 1 );
 
-// A replacement Space that reaches the same generation is not a result.
+// Once its own result is gone, a request must not take a later build's result.
+$history = Spacefast_Sync_State::defaults();
+foreach ( range( 1, 11 ) as $generation ) {
+	$history = Spacefast_Sync_State::record_change( $history, 'manual', 'event-' . $generation );
+	$history = Spacefast_Sync_State::acknowledge( $history, $generation, 'bld_' . $generation );
+	$history = Spacefast_Sync_State::acknowledge_build_terminal( $history, 1 === $generation ? 'failed' : 'succeeded' );
+}
+Spacefast_Sync_State::save( $history );
+$cli_error( static fn() => $wait_build( 1 ), 'no longer available' );
+$wait_build( 2 );
+$combined = array( 'build_outcomes_dropped' => 1, 'build_outcomes' => array( array( 'generation' => 4, 'status' => 'succeeded', 'message' => '' ) ) );
+check( 'succeeded' === Spacefast_Sync_State::build_outcome( $combined, 2 )['status'], 'a build still answers the earlier generations it combined' );
+
+// An earlier build that fails must not fail the request queued behind it.
+$build_ids = 0;
+$first_status = 'failed';
+$queued_status = 'succeeded';
+$queued_code = 201;
+$GLOBALS['spacefast_remote_handler'] = static function ( string $url, array $args ) use ( &$build_ids, &$first_status, &$queued_status, &$queued_code ): array {
+	if ( 'POST' === $args['method'] ) return response( $queued_code, array( 'build' => array( 'id' => 'bld_' . ( ++$build_ids ) ) ) );
+	if ( str_contains( $url, '/v1/builds/bld_first' ) ) return response( 200, array( 'status' => $first_status ) );
+	if ( str_contains( $url, '/v1/builds/' ) ) return response( 200, array( 'status' => $queued_status ) );
+	return response( 200, array( 'id' => 'rpc_cli', 'providerAccessStatus' => 'active', 'ready' => true ) );
+};
+$first_build = static function (): void {
+	$state = Spacefast_Sync_State::record_change( Spacefast_Sync_State::defaults(), 'manual', 'event-1' );
+	Spacefast_Sync_State::save( Spacefast_Sync_State::acknowledge( $state, 1, 'bld_first' ) );
+};
+$first_build();
+$queued = Spacefast_Plugin::do_manual_build();
+check( $queued['ok'] && $queued['retrying'] && 2 === $queued['generation'] && 0 === $build_ids, 'a build queued behind a failed one is accepted' );
+check( false !== wp_next_scheduled( Spacefast_Sync_State::HOOK ), 'a build queued behind a failed one is scheduled' );
+$first_build();
+$cli->build( array(), array( 'wait' => true ) );
+check( 1 === $build_ids, 'build wait continues past the earlier failure to its own build' );
+$queued_status = 'failed';
+$first_build();
+$cli_error( static fn() => $cli->build( array(), array( 'wait' => true ) ), 'did not finish successfully' );
+$queued_code = 403;
+$first_build();
+$cli_error( static fn() => $cli->build( array(), array( 'wait' => true ) ), 'no longer authorized' );
+Spacefast_Sync_State::save( $finished_build( 'succeeded' ) );
+
+// A replacement connection that reaches the same generation is not a result.
+Spacefast_Settings::merge( array( 'connection_id' => 'reconnected-to-same-space' ) );
+$cli_error( static fn() => $wait_build( 1 ), 'connection changed' );
+Spacefast_Settings::merge( array( 'connection_id' => '' ) );
+$wait_build( 1 );
 Spacefast_Settings::merge( array( 'space_id' => 'spc_replacement' ) );
 $cli_error( static fn() => $wait_build( 1 ), 'connection changed' );
 Spacefast_Settings::merge( $connection );
@@ -1896,16 +1946,30 @@ check( false === Spacefast_Plugin::do_manual_static_publish()['ok'], 'a blocked 
 
 Spacefast_Sync_State::save( array_merge( Spacefast_Sync_State::defaults(), array( 'desired' => 1, 'delivered' => 1, 'last_status' => 'ready', 'last_version_id' => 'ver_ready' ) ) );
 $GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 200, array( 'status' => 'ready', 'isCurrentProduction' => false ) );
-$cli_error( static fn() => $wait->invoke( $cli, 1, microtime( true ) + 0.01, $space_id ), 'Timed out' );
+$cli_error( static fn() => $wait->invoke( $cli, 1, microtime( true ) + 0.01, $connection_key ), 'Timed out' );
 $GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 200, array( 'status' => 'ready', 'isCurrentProduction' => true ) );
-$wait->invoke( $cli, 1, microtime( true ) + 1, $space_id );
+$wait->invoke( $cli, 1, microtime( true ) + 1, $connection_key );
 check( 'live' === Spacefast_Sync_State::get()['last_status'], 'ready version waits for production activation' );
+
+// A poll that outlasts the deadline must not start the next export task.
+$job->queue = 1;
+$job->steps = 0;
+Spacefast_Sync_State::mutate( static fn( array $state ): array => array_merge( $state, array( 'last_status' => 'ready' ) ) );
+$GLOBALS['spacefast_remote_handler'] = static function (): array {
+	usleep( 60000 );
+	return response( 200, array( 'status' => 'ready', 'isCurrentProduction' => true ) );
+};
+$cli_error( static fn() => $wait->invoke( $cli, 1, microtime( true ) + 0.05, $connection_key, $job ), 'Timed out' );
+check( 0 === $job->steps && $job->is_queued(), 'an expired deadline leaves the next export task queued' );
+$job->queue = 0;
 
 $GLOBALS['spacefast_remote_handler'] = static fn( string $url, array $args ): array => response(
 	str_contains( (string) $args['body'], Spacefast_Settings::get()['refresh_token'] ) ? 503 : 200
 );
-$cli_error( static fn() => $cli->disconnect( array(), array( 'yes' => true ) ), 'connection was kept' );
-check( Spacefast_Settings::selected(), 'a failed revocation keeps the credentials needed to retry it' );
+$cli->disconnect( array(), array( 'yes' => true ) );
+check( ! Spacefast_Settings::authorized(), 'a failed revocation still clears the local connection' );
+check( str_contains( (string) end( WP_CLI::$warnings ), 'may still be active' ), 'a failed revocation warns about remote access' );
+Spacefast_Settings::merge( $connection );
 
 $revoked = false;
 $GLOBALS['spacefast_remote_handler'] = static function ( string $url ) use ( &$revoked ): array {
@@ -1918,5 +1982,18 @@ check( $revoked && ! Spacefast_Settings::authorized(), 'disconnect revokes refre
 check( false === wp_next_scheduled( Spacefast_Sync_State::HOOK ), 'disconnect clears scheduled work' );
 $cli->status( array(), array( 'format' => 'json' ) );
 check( 'disconnected' === json_decode( end( WP_CLI::$lines ), true )['connection'], 'disconnected status remains valid JSON' );
+
+// Reconnecting to the same Space is a new connection; reauthorizing is not.
+$connect_space = new ReflectionMethod( Spacefast_Plugin::class, 'connect_space' );
+$connect = static function () use ( $connect_space, $connection ): string {
+	$connect_space->invoke( null, array( 'id' => $connection['space_id'] ), array( 'id' => $connection['team_id'] ) );
+	return Spacefast_Settings::connection_key();
+};
+Spacefast_Settings::merge( array_merge( $connection, array( 'space_id' => '' ) ) );
+$first_key = $connect();
+check( $first_key === $connect(), 'selecting the connected Space again keeps its connection' );
+Spacefast_Settings::disconnect();
+Spacefast_Settings::merge( array_merge( $connection, array( 'space_id' => '' ) ) );
+check( $first_key !== $connect(), 'reconnecting to the same Space creates a new connection' );
 
 fwrite( STDOUT, "Spacefast WordPress behavior tests: PASS\n" );

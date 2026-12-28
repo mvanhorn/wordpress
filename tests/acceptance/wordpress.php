@@ -267,9 +267,11 @@ function spacefast_accept_cli(): void {
 		$build = $run( 'spacefast build --wait' );
 		spacefast_accept( 0 !== $build->return_code, 'Failed build must exit non-zero.' );
 		$reject_revoke = true;
+		$credentials = Spacefast_Settings::get();
 		$disconnect = $run( 'spacefast disconnect --yes' );
-		spacefast_accept( 0 !== $disconnect->return_code && Spacefast_Settings::authorized(), 'A failed revocation must exit non-zero and keep the connection.' );
+		spacefast_accept( ! Spacefast_Settings::authorized() && str_contains( $disconnect->stderr, 'may still be active' ), 'A failed revocation must clear the connection and warn.' );
 		$reject_revoke = false;
+		Spacefast_Settings::merge( $credentials );
 		$disconnect = $run( 'spacefast disconnect --yes' );
 		spacefast_accept( 0 === $disconnect->return_code && ! Spacefast_Settings::authorized(), 'CLI disconnect failed.' );
 		spacefast_accept( count( $requests ) > 0, 'CLI commands did not use the injected transport.' );

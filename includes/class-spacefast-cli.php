@@ -89,7 +89,7 @@ final class Spacefast_CLI {
 			$deadline = microtime( true ) + $timeout;
 			$result = Spacefast_Plugin::do_manual_static_publish();
 			if ( ! $result['ok'] ) throw new RuntimeException( $result['message'] );
-			if ( $wait ) $this->wait( (int) $result['generation'], $deadline, $result['space_id'], $job );
+			if ( $wait ) $this->wait( (int) $result['generation'], $deadline, $result['connection'], $job );
 		} catch ( Throwable $failure ) {
 			$error = $failure->getMessage();
 		} finally {
@@ -117,7 +117,7 @@ final class Spacefast_CLI {
 			$deadline = microtime( true ) + 600;
 			$result = Spacefast_Plugin::do_manual_build();
 			if ( ! $result['ok'] ) throw new RuntimeException( $result['message'] );
-			if ( isset( $assoc_args['wait'] ) ) $this->wait( (int) $result['generation'], $deadline, $result['space_id'], null, true );
+			if ( isset( $assoc_args['wait'] ) ) $this->wait( (int) $result['generation'], $deadline, $result['connection'], null, true );
 		} catch ( Throwable $error ) {
 			WP_CLI::error( $error->getMessage() );
 		}
@@ -142,8 +142,8 @@ final class Spacefast_CLI {
 	/**
 	 * Revoke refresh access and remove the local connection and pending work.
 	 *
-	 * If Spacefast does not confirm the revocation, the connection is kept so the
-	 * command can be run again, and it exits non-zero.
+	 * The local connection is always removed. If Spacefast does not confirm the
+	 * revocation, the command warns that remote access may still be active.
 	 *
 	 * ## OPTIONS
 	 *
@@ -154,9 +154,12 @@ final class Spacefast_CLI {
 		WP_CLI::confirm( 'Disconnect this WordPress site from Spacefast?', $assoc_args );
 		try {
 			$result = Spacefast_Plugin::do_disconnect();
-			if ( ! $result['ok'] ) throw new RuntimeException( $result['message'] );
 		} catch ( Throwable $error ) {
 			WP_CLI::error( $error->getMessage() );
+		}
+		if ( ! $result['revoked'] ) {
+			WP_CLI::warning( $result['message'] );
+			return;
 		}
 		WP_CLI::success( 'Spacefast disconnected.' );
 	}
@@ -168,7 +171,13 @@ final class Spacefast_CLI {
 		return $timeout;
 	}
 
-	private function wait( int $generation, float $deadline, string $space_id, ?Spacefast_CLI_Export_Job $job = null, bool $build = false ): void {
+	private function check_deadline( float $deadline ): void {
+		if ( microtime( true ) >= $deadline ) {
+			throw new RuntimeException( 'Timed out waiting for Spacefast. Delivery may continue in the background; check wp spacefast status.' );
+		}
+	}
+
+	private function wait( int $generation, float $deadline, string $connection, ?Spacefast_CLI_Export_Job $job = null, bool $build = false ): void {
 		$delay = 1;
 		while ( true ) {
 			// A long-running CLI request must see updates from other workers.
@@ -176,9 +185,9 @@ final class Spacefast_CLI {
 			wp_cache_delete( Spacefast_Settings::OPTION, 'options' );
 			$state = Spacefast_Sync_State::get();
 			if ( ! Spacefast_Settings::selected() ) throw new RuntimeException( 'Spacefast was disconnected while waiting.' );
-			// Generations are local and restart with a new connection, so another
-			// Space reaching this number says nothing about the original request.
-			if ( Spacefast_Settings::get()['space_id'] !== $space_id || (int) $state['desired'] < $generation ) {
+			// Generations are local and restart with a new connection, even to the
+			// same Space, so its reaching this number proves nothing here.
+			if ( Spacefast_Settings::connection_key() !== $connection || (int) $state['desired'] < $generation ) {
 				throw new RuntimeException( 'The Spacefast connection changed while waiting.' );
 			}
 			// "delivered" advances when a build is accepted, so only its recorded
@@ -188,16 +197,14 @@ final class Spacefast_CLI {
 				if ( 'succeeded' === $outcome['status'] ) return;
 				throw new RuntimeException( $outcome['message'] );
 			}
-			if ( 'blocked' === $state['last_status'] ) {
+			if ( Spacefast_Sync_State::blocks( $state, $generation ) ) {
 				throw new RuntimeException( $state['last_message'] ?: 'Delivery failed.' );
 			}
 			$completed = ! $build
 				&& (int) $state['delivered'] >= $generation
 				&& in_array( $state['last_status'], array( 'live', 'unchanged' ), true );
 			if ( $completed && ( null === $job || ! $job->is_queued() ) ) return;
-			if ( microtime( true ) >= $deadline ) {
-				throw new RuntimeException( 'Timed out waiting for Spacefast. Delivery may continue in the background; check wp spacefast status.' );
-			}
+			$this->check_deadline( $deadline );
 			if (
 				! $build
 				&& '' !== $state['last_version_id']
@@ -224,6 +231,8 @@ final class Spacefast_CLI {
 					}
 				}
 			}
+			// The poll can outlast the deadline. Leave remaining tasks to the queue.
+			$this->check_deadline( $deadline );
 			$advanced = false;
 			if ( null !== $job ) {
 				$advanced = $job->run_step();
