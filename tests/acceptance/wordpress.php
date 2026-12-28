@@ -215,7 +215,8 @@ function spacefast_accept_cli(): void {
 	Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
 	$requests = array();
 	$failed = false;
-	$transport = static function ( $preempt, array $args, string $url ) use ( &$requests, &$failed ) {
+	$reject_revoke = false;
+	$transport = static function ( $preempt, array $args, string $url ) use ( &$requests, &$failed, &$reject_revoke ) {
 		if ( ! str_starts_with( $url, Spacefast_Settings::api_url() . '/' ) ) return $preempt;
 		$requests[] = array( 'url' => $url, 'method' => $args['method'], 'body' => $args['body'] ?? '' );
 		$data = array();
@@ -232,10 +233,14 @@ function spacefast_accept_cli(): void {
 			$data = array( 'upload' => array( 'targets' => array() ) );
 		} elseif ( str_ends_with( $url, '/versions/ver_acceptance' ) ) {
 			$data = array( 'status' => $failed ? 'failed' : 'ready', 'isCurrentProduction' => ! $failed );
-		} elseif ( str_ends_with( $url, '/builds/wordpress' ) && 'POST' === $args['method'] ) {
+		} elseif ( str_ends_with( $url, '/spc_acceptance/source/connection' ) ) {
+			$data = array( 'id' => 'rpc_acceptance', 'providerAccessStatus' => 'active' );
+		} elseif ( str_ends_with( $url, '/spc_acceptance/builds' ) && 'POST' === $args['method'] ) {
 			$data = array( 'build' => array( 'id' => 'bld_acceptance' ) );
 		} elseif ( str_ends_with( $url, '/v1/builds/bld_acceptance' ) ) {
 			$data = array( 'status' => $failed ? 'failed' : 'succeeded' );
+		} elseif ( str_ends_with( $url, '/oauth2/revoke' ) ) {
+			$code = $reject_revoke ? 503 : 200;
 		} elseif ( str_ends_with( $url, '/spc_acceptance' ) ) {
 			$data = array( 'config' => array(), 'settingsDigest' => 'acceptance-digest' );
 		}
@@ -261,6 +266,10 @@ function spacefast_accept_cli(): void {
 		$failed = true;
 		$build = $run( 'spacefast build --wait' );
 		spacefast_accept( 0 !== $build->return_code, 'Failed build must exit non-zero.' );
+		$reject_revoke = true;
+		$disconnect = $run( 'spacefast disconnect --yes' );
+		spacefast_accept( 0 !== $disconnect->return_code && Spacefast_Settings::authorized(), 'A failed revocation must exit non-zero and keep the connection.' );
+		$reject_revoke = false;
 		$disconnect = $run( 'spacefast disconnect --yes' );
 		spacefast_accept( 0 === $disconnect->return_code && ! Spacefast_Settings::authorized(), 'CLI disconnect failed.' );
 		spacefast_accept( count( $requests ) > 0, 'CLI commands did not use the injected transport.' );

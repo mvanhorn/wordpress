@@ -162,6 +162,7 @@ final class Spacefast_OAuth {
 		if ( empty( $data['access_token'] ) || empty( $data['refresh_token'] ) ) {
 			return array( 'ok' => false, 'message' => 'Spacefast returned an incomplete authorization.' );
 		}
+		// Best effort: a failure here must not discard the new authorization.
 		$this->revoke( $previous );
 		Spacefast_Settings::merge(
 			array(
@@ -250,16 +251,24 @@ final class Spacefast_OAuth {
 		return (string) $settings['access_token'];
 	}
 
-	/** @param array<string,mixed>|null $settings Settings whose tokens should be revoked. */
-	public function revoke( ?array $settings = null ): void {
+	/**
+	 * Every token is attempted, even after an earlier one fails.
+	 *
+	 * @param array<string,mixed>|null $settings Settings whose tokens should be revoked.
+	 * @return bool Whether Spacefast confirmed every revocation.
+	 */
+	public function revoke( ?array $settings = null ): bool {
 		$settings = $settings ?? Spacefast_Settings::get();
+		$revoked = true;
 		foreach ( array( $settings['refresh_token'], $settings['access_token'] ) as $token ) {
 			if ( ! is_string( $token ) || '' === $token ) continue;
-			$this->form_request(
+			$result = $this->form_request(
 				$settings['api_url'] . '/v1/auth/oauth2/revoke',
 				array( 'token' => $token, 'client_id' => (string) $settings['client_id'] )
 			);
+			if ( ! $result['ok'] ) $revoked = false;
 		}
+		return $revoked;
 	}
 
 	/** @return array{ok:bool,message:string,data:array<string,mixed>} */

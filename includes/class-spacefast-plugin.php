@@ -349,14 +349,19 @@ final class Spacefast_Plugin {
 
 	public static function disconnect(): void {
 		self::assert_admin( 'spacefast_wordpress_disconnect' );
-		self::do_disconnect();
-		self::notice( 'success', __( 'Spacefast disconnected and its refresh access was revoked.', 'spacefast-wordpress' ) );
+		$result = self::do_disconnect();
+		self::notice( $result['ok'] ? 'success' : 'error', $result['message'] );
 		self::redirect();
 	}
 
-	public static function do_disconnect(): void {
-		( new Spacefast_OAuth() )->revoke();
+	/** @return array{ok:bool,message:string} */
+	public static function do_disconnect(): array {
+		// The saved tokens are the only way to retry a failed revocation.
+		if ( ! ( new Spacefast_OAuth() )->revoke() ) {
+			return array( 'ok' => false, 'message' => __( 'Spacefast did not confirm that access was revoked, so the connection was kept. Try disconnecting again.', 'spacefast-wordpress' ) );
+		}
 		Spacefast_Settings::disconnect();
+		return array( 'ok' => true, 'message' => __( 'Spacefast disconnected and its refresh access was revoked.', 'spacefast-wordpress' ) );
 	}
 
 	public static function test_connection(): void {
@@ -377,10 +382,11 @@ final class Spacefast_Plugin {
 		self::assert_admin( 'spacefast_wordpress_build' );
 		$result = self::do_manual_build();
 		if ( ! $result['ok'] ) self::notice( 'error', $result['message'] );
+		elseif ( $result['retrying'] ) self::notice( 'success', $result['message'] );
 		self::redirect();
 	}
 
-	/** @return array{ok:bool,message:string,generation?:int} */
+	/** @return array{ok:bool,message:string,generation?:int,space_id?:string,retrying?:bool} */
 	public static function do_manual_build(): array {
 		if ( Spacefast_Settings::MODE_HEADLESS !== Spacefast_Settings::mode() ) {
 			return array( 'ok' => false, 'message' => __( 'Switch to Headless CMS to trigger repository builds.', 'spacefast-wordpress' ) );
@@ -388,15 +394,20 @@ final class Spacefast_Plugin {
 		if ( ! Spacefast_Settings::selected() ) {
 			return array( 'ok' => false, 'message' => __( 'Connect Spacefast and choose a Space first.', 'spacefast-wordpress' ) );
 		}
-		self::record_change( 'manual', true );
-		$generation = (int) Spacefast_Sync_State::get()['desired'];
+		$space_id = (string) Spacefast_Settings::get()['space_id'];
+		$generation = self::record_change( 'manual', true );
 		wp_clear_scheduled_hook( Spacefast_Sync_State::HOOK );
 		self::deliver();
 		$state = Spacefast_Sync_State::get();
+		$retrying = 'retrying' === $state['last_status'];
 		return array(
-			'ok' => ! in_array( $state['last_status'], array( 'blocked', 'retrying' ), true ),
-			'message' => (string) $state['last_message'] ?: __( 'Build requested.', 'spacefast-wordpress' ),
+			'ok' => 'blocked' !== $state['last_status'],
+			'message' => $retrying
+				? __( 'Spacefast could not start the build yet. A retry is scheduled.', 'spacefast-wordpress' )
+				: ( (string) $state['last_message'] ?: __( 'Build requested.', 'spacefast-wordpress' ) ),
 			'generation' => $generation,
+			'space_id' => $space_id,
+			'retrying' => $retrying,
 		);
 	}
 
@@ -407,7 +418,7 @@ final class Spacefast_Plugin {
 		self::redirect();
 	}
 
-	/** @return array{ok:bool,message:string,generation?:int} */
+	/** @return array{ok:bool,message:string,generation?:int,space_id?:string} */
 	public static function do_manual_static_publish(): array {
 		if ( Spacefast_Settings::MODE_STATIC !== Spacefast_Settings::mode() ) {
 			return array( 'ok' => false, 'message' => __( 'Switch to Static WordPress to publish an export.', 'spacefast-wordpress' ) );
@@ -421,20 +432,22 @@ final class Spacefast_Plugin {
 		$before = Spacefast_Sync_State::get();
 		$was_active = self::static_delivery_active( $before );
 		$previous_attempt = (int) $before['last_attempt_at'];
-		self::record_change( 'manual', true );
-		$generation = (int) Spacefast_Sync_State::get()['desired'];
+		$space_id = (string) Spacefast_Settings::get()['space_id'];
+		$generation = self::record_change( 'manual', true );
 		wp_clear_scheduled_hook( Spacefast_Sync_State::HOOK );
 		self::deliver();
 		$state = Spacefast_Sync_State::get();
 		$active = self::static_delivery_active( $state );
 		$started = $active && ( ! $was_active || (int) $state['last_attempt_at'] > $previous_attempt );
-		$message = $started
-			? __( 'Publishing started. You can leave this page.', 'spacefast-wordpress' )
-			: ( $active
-				? __( 'A publish is already running. Your latest changes will publish next.', 'spacefast-wordpress' )
-				: ( (string) $state['last_message'] ?: __( 'The publish could not start. The current live version is safe.', 'spacefast-wordpress' ) )
-			);
-		return array( 'ok' => $active, 'message' => $message, 'generation' => $generation );
+		// Anything else that is not blocked was recorded and has a retry scheduled.
+		$accepted = 'blocked' !== $state['last_status'];
+		$message = match ( true ) {
+			$started => __( 'Publishing started. You can leave this page.', 'spacefast-wordpress' ),
+			$active => __( 'A publish is already running. Your latest changes will publish next.', 'spacefast-wordpress' ),
+			$accepted => __( 'Publish requested. It is pending and will start automatically.', 'spacefast-wordpress' ),
+			default => (string) $state['last_message'] ?: __( 'The publish could not start. The current live version is safe.', 'spacefast-wordpress' ),
+		};
+		return array( 'ok' => $accepted, 'message' => $message, 'generation' => $generation, 'space_id' => $space_id );
 	}
 
 	public static function save_settings(): void {
@@ -652,13 +665,14 @@ final class Spacefast_Plugin {
 		self::record_change( 'user' );
 	}
 
-	private static function record_change( string $reason, bool $force = false ): void {
+	/** @return int Generation that includes this change. */
+	private static function record_change( string $reason, bool $force = false ): int {
 		if (
 			( self::$change_recorded && ! $force )
 			|| ! Spacefast_Settings::selected()
 			|| ( ! $force && empty( Spacefast_Settings::get()['automatic_sync'] ) )
 		) {
-			return;
+			return (int) Spacefast_Sync_State::get()['desired'];
 		}
 		self::$change_recorded = true;
 		$event_id = (string) wp_generate_uuid4();
@@ -670,6 +684,7 @@ final class Spacefast_Plugin {
 			)
 		);
 		self::schedule_after_change( (int) $state['last_change_at'] );
+		return (int) $state['desired'];
 	}
 
 	private static function schedule_after_change( int $changed_at ): void {
@@ -785,7 +800,9 @@ final class Spacefast_Plugin {
 		$result = ( new Spacefast_Client() )->get_build( (string) $snapshot['last_build_id'] );
 		if ( ! $result['ok'] ) {
 			if ( $result['retryable'] ) self::schedule( time() + 60 );
-			else self::static_publish_failed( $result['message'] );
+			else Spacefast_Sync_State::mutate(
+				static fn( array $state ): array => Spacefast_Sync_State::acknowledge_build_terminal( $state, 'failed', $result['message'] )
+			);
 			return;
 		}
 		$build = $result['data'];

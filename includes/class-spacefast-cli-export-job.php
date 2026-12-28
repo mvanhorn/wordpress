@@ -8,8 +8,12 @@ class Spacefast_CLI_Export_Job extends \Simply_Static\Archive_Creation_Job {
 	private bool $task_finished = false;
 
 	public function dispatch() {
-		// start() must finish recording its generation before any task executes.
-		return self::$inline ? array() : parent::dispatch();
+		if ( ! self::$inline ) return parent::dispatch();
+		// start() must finish recording its generation before any task executes,
+		// so send no loopback request. Keep the healthcheck: if this process is
+		// killed, WP-Cron can still resume the queue. complete() clears it.
+		$this->schedule_event();
+		return array();
 	}
 
 	public function run_step(): bool {

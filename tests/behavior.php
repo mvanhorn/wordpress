@@ -1718,6 +1718,47 @@ $cli_error( static fn() => $cli->build( array(), array( 'wait' => true ) ), 'did
 $GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 403 );
 $cli_error( static fn() => $cli->build( array(), array() ), 'no longer authorized' );
 
+Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
+$GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 503 );
+$retrying_build = Spacefast_Plugin::do_manual_build();
+check(
+	$retrying_build['ok'] && $retrying_build['retrying'] && str_contains( $retrying_build['message'], 'retry is scheduled' ),
+	'a build whose retry is scheduled is accepted'
+);
+check( false !== wp_next_scheduled( Spacefast_Sync_State::HOOK ), 'a retryable build failure schedules its retry' );
+
+$record_change = new ReflectionMethod( Spacefast_Plugin::class, 'record_change' );
+Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
+check( 1 === $record_change->invoke( null, 'manual', true ), 'recording a change returns the generation it created' );
+check( 2 === $record_change->invoke( null, 'manual', true ), 'each recorded change returns its own generation' );
+
+// Generation 1 finishes, then new content is saved before the waiter polls.
+$wait = new ReflectionMethod( Spacefast_CLI::class, 'wait' );
+$finished_build = static function ( string $status, string $message = '' ): array {
+	$state = Spacefast_Sync_State::record_change( Spacefast_Sync_State::defaults(), 'manual', 'event-1' );
+	$state = Spacefast_Sync_State::acknowledge( $state, 1, 'bld_cli' );
+	$state = Spacefast_Sync_State::acknowledge_build_terminal( $state, $status, $message );
+	return Spacefast_Sync_State::record_change( $state, 'post_publish', 'event-2' );
+};
+$space_id = $connection['space_id'];
+$wait_build = static fn( int $generation ) => $wait->invoke( $cli, $generation, microtime( true ) + 0.01, $space_id, null, true );
+Spacefast_Sync_State::save( $finished_build( 'failed', 'Build broke' ) );
+check( 'pending' === Spacefast_Sync_State::get()['last_status'], 'new content after a failed build is pending' );
+$cli_error( static fn() => $wait_build( 1 ), 'Build broke' );
+$rebuilt = Spacefast_Sync_State::acknowledge( Spacefast_Sync_State::get(), 2, 'bld_next' );
+Spacefast_Sync_State::save( Spacefast_Sync_State::acknowledge_build_terminal( $rebuilt, 'succeeded' ) );
+$cli_error( static fn() => $wait_build( 1 ), 'Build broke' );
+$wait_build( 2 );
+Spacefast_Sync_State::save( $finished_build( 'succeeded' ) );
+$wait_build( 1 );
+
+// A replacement Space that reaches the same generation is not a result.
+Spacefast_Settings::merge( array( 'space_id' => 'spc_replacement' ) );
+$cli_error( static fn() => $wait_build( 1 ), 'connection changed' );
+Spacefast_Settings::merge( $connection );
+Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
+$cli_error( static fn() => $wait_build( 1 ), 'connection changed' );
+
 $patch = array();
 $GLOBALS['spacefast_remote_handler'] = static function ( string $url, array $args ) use ( &$patch ): array {
 	if ( 'PATCH' === $args['method'] ) $patch = json_decode( $args['body'], true );
@@ -1741,6 +1782,8 @@ eval( 'namespace Simply_Static {
 		public $perform;
 		public function set_current_site_id($site_id) {}
 		public function set_options($options) {}
+		public $healthchecks = 0;
+		protected function schedule_event() { $this->healthchecks++; }
 		public function dispatch() { $this->dispatches++; return array(); }
 		public function is_queued() { return $this->queue > 0; }
 		public function is_processing() { return $this->processing; }
@@ -1814,6 +1857,7 @@ $cli->publish( array(), array( 'wait' => true, 'timeout' => '5' ) );
 check( ! get_option( 'simply-static-use-single' ) && ! get_option( 'simply-static-use-build' ) && ! get_option( 'simply-static-404-only' ), 'CLI starts a full export despite previous partial scope' );
 check( 2 === $job->steps && 0 === $job->dispatches, 'publish wait drains tasks and cleanup inline without async dispatch' );
 check( 'ver_cli' === Spacefast_Sync_State::get()['last_version_id'], 'publish wait saves the live version' );
+check( 0 < $job->healthchecks, 'inline publish keeps the healthcheck that resumes a killed export' );
 check( ! Spacefast_CLI_Export_Job::$inline, 'publish restores ordinary background dispatch' );
 $cli->publish( array(), array() );
 check( 1 === $job->dispatches && 2 === $job->queue, 'publish without wait leaves background work queued' );
@@ -1828,13 +1872,40 @@ $cli_error( static fn() => $cli->publish( array(), array( 'wait' => true, 'timeo
 check( $job->is_queued() && ! Spacefast_CLI_Export_Job::$inline, 'timeout preserves queued work and restores dispatch' );
 $job->processing = false;
 
-$wait = new ReflectionMethod( Spacefast_CLI::class, 'wait' );
+// Accepted changes that cannot start yet stay pending instead of failing.
+$start_export = \Simply_Static\Plugin::$start;
+$job->queue = 0;
+Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
+\Simply_Static\Plugin::$start = static fn(): bool => false;
+$deferred = Spacefast_Plugin::do_manual_static_publish();
+check( $deferred['ok'] && str_contains( $deferred['message'], 'pending' ), 'a publish Simply Static cannot start yet is pending' );
+Spacefast_Sync_State::claim_lock( Spacefast_Plugin::LOCK_OPTION, 'other-worker', time() );
+$deferred = Spacefast_Plugin::do_manual_static_publish();
+check( $deferred['ok'] && false !== wp_next_scheduled( Spacefast_Sync_State::HOOK ), 'a publish behind another worker is pending' );
+Spacefast_Sync_State::release_lock( Spacefast_Plugin::LOCK_OPTION, 'other-worker' );
+$starts = 0;
+\Simply_Static\Plugin::$start = static function () use ( &$starts, $start_export ): bool {
+	return 1 < ++$starts && $start_export();
+};
+$job->perform = static function (): void { Spacefast_Plugin::static_publish_completed( 'ver_deferred', 'live' ); };
+$cli->publish( array(), array( 'wait' => true, 'timeout' => '5' ) );
+check( 2 === $starts && 'ver_deferred' === Spacefast_Sync_State::get()['last_version_id'], 'publish wait keeps waiting for a deferred publish' );
+\Simply_Static\Plugin::$start = static function (): bool { throw new RuntimeException( 'Export rejected' ); };
+check( false === Spacefast_Plugin::do_manual_static_publish()['ok'], 'a blocked publish still fails' );
+\Simply_Static\Plugin::$start = $start_export;
+
 Spacefast_Sync_State::save( array_merge( Spacefast_Sync_State::defaults(), array( 'desired' => 1, 'delivered' => 1, 'last_status' => 'ready', 'last_version_id' => 'ver_ready' ) ) );
 $GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 200, array( 'status' => 'ready', 'isCurrentProduction' => false ) );
-$cli_error( static fn() => $wait->invoke( $cli, 1, microtime( true ) + 0.01 ), 'Timed out' );
+$cli_error( static fn() => $wait->invoke( $cli, 1, microtime( true ) + 0.01, $space_id ), 'Timed out' );
 $GLOBALS['spacefast_remote_handler'] = static fn(): array => response( 200, array( 'status' => 'ready', 'isCurrentProduction' => true ) );
-$wait->invoke( $cli, 1, microtime( true ) + 1 );
+$wait->invoke( $cli, 1, microtime( true ) + 1, $space_id );
 check( 'live' === Spacefast_Sync_State::get()['last_status'], 'ready version waits for production activation' );
+
+$GLOBALS['spacefast_remote_handler'] = static fn( string $url, array $args ): array => response(
+	str_contains( (string) $args['body'], Spacefast_Settings::get()['refresh_token'] ) ? 503 : 200
+);
+$cli_error( static fn() => $cli->disconnect( array(), array( 'yes' => true ) ), 'connection was kept' );
+check( Spacefast_Settings::selected(), 'a failed revocation keeps the credentials needed to retry it' );
 
 $revoked = false;
 $GLOBALS['spacefast_remote_handler'] = static function ( string $url ) use ( &$revoked ): array {

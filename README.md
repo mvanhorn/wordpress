@@ -106,8 +106,9 @@ succeed, including a queued successor if another build was already running.
 Without `--wait`, both commands return after requesting background delivery.
 
 The default wait limit is 600 seconds. `publish --timeout=<s>` accepts a positive
-integer and sets that limit; it is checked between tasks and HTTP requests, so an
-in-flight step may finish after the deadline. Failure or timeout exits non-zero.
+integer and sets that limit; it is checked between export tasks and status polls, so
+an in-flight step may finish after the deadline. Settings sync and export startup
+before the first poll are not bounded by it. Failure or timeout exits non-zero.
 Timeout leaves queued work available to the normal background worker. Paused or
 canceled exports fail the wait. Custom Simply Static workers must support the
 inline adapter; unsupported workers report an error before starting a wait.
@@ -117,7 +118,9 @@ receipts, delivery state, and whether changes remain pending. JSON output is a
 single object and never includes OAuth credentials. Status does not refresh the
 remote state. `sync-settings` honors the WordPress sync preferences for title,
 description, search visibility, and the headless source. `disconnect` prompts
-unless `--yes` is supplied. Use WP-CLI's `--url=<site>` to select a multisite site.
+unless `--yes` is supplied; if Spacefast does not confirm the revocation, it keeps
+the connection and exits non-zero so you can run it again. Use WP-CLI's
+`--url=<site>` to select a multisite site.
 
 ## Operate and remove
 

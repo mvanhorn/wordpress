@@ -33,12 +33,13 @@ Connect a Team and Space under Settings > Spacefast first, then use WP-CLI:
 * `wp spacefast publish [--wait] [--timeout=600]` starts a full Simply Static export in Static WordPress mode.
 * `wp spacefast build [--wait]` requests a production repository build in Headless CMS mode.
 * `wp spacefast sync-settings` pushes the settings enabled under WordPress sync.
-* `wp spacefast disconnect [--yes]` revokes refresh access and clears the local connection.
+* `wp spacefast disconnect [--yes]` revokes refresh access and clears the local connection. If the revocation is not confirmed, it keeps the connection and exits non-zero so you can retry.
 
 With --wait, export tasks run inline using free Simply Static, without WP-Cron.
 Publish waits for a live version or an unchanged export; build waits for success.
 Both wait up to 600 seconds by default and exit non-zero on failure or timeout.
-Publish accepts a positive integer timeout, checked between tasks and HTTP requests.
+Publish accepts a positive integer timeout, checked between export tasks and status
+polls. Settings sync and export startup before the first poll are not bounded by it.
 Timed-out work may continue in the background. Status reports saved state without
 contacting Spacefast. Use --url=<site> to select a site on multisite.
 
