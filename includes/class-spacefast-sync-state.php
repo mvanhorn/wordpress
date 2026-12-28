@@ -94,6 +94,31 @@ final class Spacefast_Sync_State {
 		return $state;
 	}
 
+	/**
+	 * Keep the result of a generation, so later changes cannot erase it. A
+	 * rejected generation that is sent again takes its newest result.
+	 *
+	 * @param array<string,mixed> $state State.
+	 * @return array<string,mixed>
+	 */
+	public static function record_build_outcome( array $state, int $generation, string $status, string $message ): array {
+		$state = array_merge( self::defaults(), $state );
+		$outcomes = array_values(
+			array_filter(
+				(array) $state['build_outcomes'],
+				static fn( array $outcome ): bool => (int) $outcome['generation'] !== $generation
+			)
+		);
+		$outcomes[] = array( 'generation' => $generation, 'status' => $status, 'message' => $message );
+		// Remember how far the removed history reached, so a later build is never
+		// reported as the result of a request whose own result is gone.
+		foreach ( array_slice( $outcomes, 0, -10 ) as $dropped ) {
+			$state['build_outcomes_dropped'] = max( (int) $state['build_outcomes_dropped'], (int) $dropped['generation'] );
+		}
+		$state['build_outcomes'] = array_slice( $outcomes, -10 );
+		return $state;
+	}
+
 	/** @param array<string,mixed> $state State. @return array<string,mixed> */
 	public static function acknowledge_build_terminal( array $state, string $status, string $message = '' ): array {
 		$state = array_merge( self::defaults(), $state );
@@ -101,17 +126,8 @@ final class Spacefast_Sync_State {
 			$message = 'The build did not finish successfully. The previous live version is safe.';
 		}
 		// Only one build runs at a time, so the last accepted generation is the
-		// one that just finished. Later changes must not erase this result.
-		$outcomes = array_merge(
-			(array) $state['build_outcomes'],
-			array( array( 'generation' => (int) $state['delivered'], 'status' => $status, 'message' => $message ) )
-		);
-		// Remember how far the removed history reached, so a later build is never
-		// reported as the result of a request whose own result is gone.
-		foreach ( array_slice( $outcomes, 0, -10 ) as $dropped ) {
-			$state['build_outcomes_dropped'] = max( (int) $state['build_outcomes_dropped'], (int) $dropped['generation'] );
-		}
-		$state['build_outcomes'] = array_slice( $outcomes, -10 );
+		// one that just finished.
+		$state = self::record_build_outcome( $state, (int) $state['delivered'], $status, $message );
 		if ( 'succeeded' === $status ) {
 			$state['last_status'] = (int) $state['desired'] > (int) $state['delivered'] ? 'pending' : 'live';
 			$state['last_message'] = '';

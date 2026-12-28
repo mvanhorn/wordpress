@@ -1769,6 +1769,26 @@ $wait_build( 2 );
 Spacefast_Sync_State::save( $finished_build( 'succeeded' ) );
 $wait_build( 1 );
 
+// A request Spacefast rejects keeps that result when a later build succeeds.
+$start_code = 403;
+$GLOBALS['spacefast_remote_handler'] = static function ( string $url, array $args ) use ( &$start_code ): array {
+	if ( 'POST' === $args['method'] ) return response( $start_code, array( 'build' => array( 'id' => 'bld_later' ) ) );
+	if ( str_contains( $url, '/v1/builds/' ) ) return response( 200, array( 'status' => 'succeeded' ) );
+	return response( 200, array( 'id' => 'rpc_cli', 'providerAccessStatus' => 'active', 'ready' => true ) );
+};
+Spacefast_Sync_State::save( Spacefast_Sync_State::defaults() );
+$rejected = Spacefast_Plugin::do_manual_build();
+check( ! $rejected['ok'] && 1 === $rejected['generation'], 'a rejected build request fails' );
+$start_code = 201;
+$cli->build( array(), array( 'wait' => true ) );
+$cli_error( static fn() => $wait_build( 1 ), 'no longer authorized' );
+$wait_build( 2 );
+
+// Sending a rejected generation again replaces its result.
+$resent = Spacefast_Sync_State::record_build_outcome( Spacefast_Sync_State::defaults(), 1, 'failed', 'Rejected' );
+$resent = Spacefast_Sync_State::record_build_outcome( $resent, 1, 'succeeded', '' );
+check( 'succeeded' === Spacefast_Sync_State::build_outcome( $resent, 1 )['status'] && 1 === count( $resent['build_outcomes'] ), 'a resent generation takes its newest result' );
+
 // Once its own result is gone, a request must not take a later build's result.
 $history = Spacefast_Sync_State::defaults();
 foreach ( range( 1, 11 ) as $generation ) {

@@ -799,8 +799,9 @@ final class Spacefast_Plugin {
 					if ( $result['retryable'] ) {
 						$state['attempts'] = (int) $state['attempts'] + 1;
 						$state['next_at'] = time() + Spacefast_Sync_State::retry_delay( $state['attempts'] );
+						return $state;
 					}
-					return $state;
+					return Spacefast_Sync_State::record_build_outcome( $state, $generation, 'failed', $result['message'] );
 				}
 			);
 			if ( $result['retryable'] ) {
